@@ -154,15 +154,30 @@ export const megaCenters = pgTable("mega_centers", {
   branchId: varchar({ length: 24 }).references(() => branches.id, { onDelete: "set null" }),
 }, (table) => [index("idx_mega_centers_branch_id").on(table.branchId)]);
 
-export const passwordResets = pgTable("password_resets", {
-  id: uuid()
-    .default(sql`gen_random_uuid()`)
-    .primaryKey()
-    .notNull(),
-  email: varchar({ length: 255 }).notNull(),
-  code: varchar({ length: 10 }).notNull(),
-  expiresAt: timestamp({ mode: "string" }).notNull(),
-  createdAt: timestamp({ mode: "string" }).defaultNow().notNull(),
+export const passwordResets = pgTable(
+  "password_resets",
+  {
+    id: uuid()
+      .default(sql`gen_random_uuid()`)
+      .primaryKey()
+      .notNull(),
+    email: varchar({ length: 255 }).notNull(),
+    // HMAC of the 6-digit code (see lib/reset-code.ts), never the code itself.
+    code: varchar({ length: 64 }).notNull(),
+    // Code checks made so far; the code stops working at MAX_CODE_CHECKS.
+    attempts: integer().default(0).notNull(),
+    expiresAt: timestamp({ mode: "string" }).notNull(),
+    createdAt: timestamp({ mode: "string" }).defaultNow().notNull(),
+  },
+  (table) => [index("idx_password_resets_email").on(table.email)]
+);
+
+// Fixed-window counters that slow down password guessing and email spam
+// (see lib/auth-throttle.ts). One row per key, e.g. "signin:email:a@b.com".
+export const authThrottle = pgTable("auth_throttle", {
+  key: varchar({ length: 320 }).primaryKey().notNull(),
+  count: integer().default(0).notNull(),
+  windowStart: timestamp({ mode: "string" }).defaultNow().notNull(),
 });
 
 export const exams = pgTable(
@@ -176,6 +191,9 @@ export const exams = pgTable(
     description: text(),
     courseId: uuid(),
     price: integer(),
+    // Google Play in-app product sold for this exam. Null: the default for its
+    // price, exam_<currency>_<price> (see lib/google-play.ts).
+    googlePlayProductId: varchar({ length: 100 }),
     passingScore: integer().default(50).notNull(),
     timeLimitMinutes: integer(),
     isPublished: boolean().default(false).notNull(),
@@ -328,10 +346,14 @@ export const payments = pgTable(
     reference: varchar({ length: 64 }).notNull(),
     amount: integer().notNull(),
     currency: varchar({ length: 3 }).default("GHS").notNull(),
-    // pending | success | failed
+    // pending | success | failed | refunded
     status: varchar({ length: 16 }).default("pending").notNull(),
     createdAt: timestamp({ mode: "string" }).defaultNow().notNull(),
     paidAt: timestamp({ mode: "string" }),
+    // Google Play: the purchase token, and when it was consumed (so the same
+    // product can be bought again, e.g. for another exam at that price).
+    purchaseToken: text(),
+    finalizedAt: timestamp({ mode: "string" }),
   },
   (table) => [
     foreignKey({
@@ -345,6 +367,7 @@ export const payments = pgTable(
       name: "FK_payments_exam",
     }).onDelete("cascade"),
     unique("UQ_payments_reference").on(table.reference),
+    unique("UQ_payments_purchase_token").on(table.purchaseToken),
     index("idx_payments_user_exam").on(table.userId, table.examId),
   ]
 );

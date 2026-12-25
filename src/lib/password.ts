@@ -1,3 +1,5 @@
+import { z } from "zod";
+
 const ITERATIONS = 100000;
 const KEY_LENGTH = 64;
 const SALT_LENGTH = 16;
@@ -85,3 +87,13 @@ export async function comparePassword(
   }
   return match === 0;
 }
+
+/**
+ * Rules for a new password (sign-up, reset, change). Existing shorter
+ * passwords keep working for sign-in.
+ */
+export const newPassword = z
+  .string()
+  .min(8, "Password must be at least 8 characters")
+  .max(128, "Password must be at most 128 characters")
+  .refine((p) => p.trim().length > 0, "Password can't be only spaces");

@@ -1,12 +1,14 @@
 import { and, eq, gt, lt } from "drizzle-orm";
 import { sql } from "drizzle-orm";
 import { createDb, type Db } from "../db";
-import { payments } from "../db/schema";
+import { passwordResets, payments } from "../db/schema";
+import { pruneThrottle } from "./auth-throttle";
 import { processReceipts } from "./expo-push";
-import { reconcilePayment } from "./exam-payment";
+import { processGooglePlayRefunds, reconcilePayment, retryUnfinalizedGooglePlay } from "./exam-payment";
+import { googlePlayConfig, type GooglePlayEnv } from "./google-play";
 import { notifyPaid, notifyUsers, pushConfig, type NewNotification, type NotifyEnv } from "./notify";
 
-export type ScheduledEnv = NotifyEnv & {
+export type ScheduledEnv = NotifyEnv & GooglePlayEnv & {
   DATABASE_URL: string;
   PAYSTACK_SECRET_KEY?: string;
   PAYSTACK_BASE_URL?: string;
@@ -28,9 +30,30 @@ function period(days: number, now = Date.now()): number {
 export async function runScheduled(cron: string, env: ScheduledEnv): Promise<Record<string, unknown>> {
   const db = createDb(env.DATABASE_URL);
   if (cron === CRON_DAILY_REMINDERS) {
-    return sendDailyReminders(db, env);
+    const auth = await pruneAuthData(db).catch((err) => {
+      console.error("[cron] auth cleanup failed:", err);
+      return { error: String(err) };
+    });
+    const googlePlay = googlePlayConfig(env);
+    const refunds = googlePlay
+      ? await processGooglePlayRefunds(db, googlePlay).catch((err) => {
+          console.error("[cron] Google Play refunds failed:", err);
+          return { error: String(err) };
+        })
+      : null;
+    return { ...(await sendDailyReminders(db, env)), auth, googlePlayRefunds: refunds };
   }
   return runFrequentJobs(db, env);
+}
+
+/** Daily: drop stale sign-in counters and reset codes expired over a day ago. */
+export async function pruneAuthData(db: Db): Promise<{ throttle: number; resetCodes: number }> {
+  const throttle = await pruneThrottle(db);
+  const codes = await db
+    .delete(passwordResets)
+    .where(sql`${passwordResets.expiresAt} < (now() at time zone 'utc') - interval '1 day'`)
+    .returning({ id: passwordResets.id });
+  return { throttle, resetCodes: codes.length };
 }
 
 /** Every 15 min: delivery receipts + catch payments whose webhook never arrived. */
@@ -46,6 +69,7 @@ export async function runFrequentJobs(db: Db, env: ScheduledEnv): Promise<Record
       .from(payments)
       .where(
         and(
+          eq(payments.provider, "paystack"),
           eq(payments.status, "pending"),
           lt(payments.createdAt, new Date(Date.now() - 2 * 60 * 1000).toISOString()),
           gt(payments.createdAt, new Date(Date.now() - 2 * DAY_MS).toISOString())
@@ -64,7 +88,15 @@ export async function runFrequentJobs(db: Db, env: ScheduledEnv): Promise<Record
     }
   }
 
-  return { receipts, reconciled };
+  const googlePlay = googlePlayConfig(env);
+  const consumed = googlePlay
+    ? await retryUnfinalizedGooglePlay(db, googlePlay).catch((err) => {
+        console.error("[cron] Google Play consume retry failed:", err);
+        return 0;
+      })
+    : 0;
+
+  return { receipts, reconciled, googlePlayConsumed: consumed };
 }
 
 /** Daily: nudge people who stalled. Each reminder is deduped per period. */

@@ -22,7 +22,10 @@ import {
   hasPaidForExam,
   reconcilePayment,
   latestPendingPayment,
+  examProductId,
+  verifyGooglePlayPurchase,
 } from "../lib/exam-payment";
+import { googlePlayConfig, PRODUCT_ID_RE, type GooglePlayEnv } from "../lib/google-play";
 
 type Env = {
   Bindings: {
@@ -32,7 +35,7 @@ type Env = {
     PAYSTACK_BASE_URL?: string;
     EXPO_PUSH_URL?: string;
     EXPO_ACCESS_TOKEN?: string;
-  };
+  } & GooglePlayEnv;
   Variables: {
     user: JwtPayload;
   };
@@ -42,11 +45,24 @@ const examsRouter = new Hono<Env>();
 
 // --- Schemas ---
 
+/** Optional override of the exam's Play product (default: exam_<currency>_<price>). */
+const googlePlayProductId = z
+  .string()
+  .regex(PRODUCT_ID_RE, "Product ID: lowercase letters, digits, _ and . only")
+  .nullable()
+  .optional();
+
+const googlePlayVerifySchema = z.object({
+  productId: z.string().min(1).max(100),
+  purchaseToken: z.string().min(1).max(4096),
+});
+
 const createExamSchema = z.object({
   title: z.string().min(1).max(255),
   description: z.string().nullable().optional(),
   courseId: z.string().uuid().nullable().optional(),
   price: z.number().int().min(0).nullable().optional(),
+  googlePlayProductId,
   passingScore: z.number().int().min(0).max(100).optional(),
   timeLimitMinutes: z.number().int().positive().nullable().optional(),
 });
@@ -56,6 +72,7 @@ const updateExamSchema = z.object({
   description: z.string().nullable().optional(),
   courseId: z.string().uuid().nullable().optional(),
   price: z.number().int().min(0).nullable().optional(),
+  googlePlayProductId,
   passingScore: z.number().int().min(0).max(100).optional(),
   timeLimitMinutes: z.number().int().positive().nullable().optional(),
 });
@@ -82,6 +99,7 @@ const importExamSchema = z.object({
     description: z.string().nullable().optional(),
     courseId: z.string().uuid().nullable().optional(),
     price: z.number().int().min(0).nullable().optional(),
+    googlePlayProductId,
     passingScore: z.number().int().min(0).max(100).optional(),
     timeLimitMinutes: z.number().int().positive().nullable().optional(),
   }),
@@ -152,6 +170,7 @@ examsRouter.post("/import", authGuard, adminGuard, async (c) => {
       description: parsed.data.exam.description ?? null,
       courseId: parsed.data.exam.courseId ?? null,
       price: parsed.data.exam.price ?? null,
+      googlePlayProductId: parsed.data.exam.googlePlayProductId ?? null,
       passingScore: parsed.data.exam.passingScore ?? 50,
       timeLimitMinutes: parsed.data.exam.timeLimitMinutes ?? null,
       isPublished: false,
@@ -194,6 +213,7 @@ examsRouter.post("/", authGuard, adminGuard, async (c) => {
       description: parsed.data.description ?? null,
       courseId: parsed.data.courseId ?? null,
       price: parsed.data.price ?? null,
+      googlePlayProductId: parsed.data.googlePlayProductId ?? null,
       passingScore: parsed.data.passingScore ?? 50,
       timeLimitMinutes: parsed.data.timeLimitMinutes ?? null,
     })
@@ -245,6 +265,8 @@ examsRouter.get("/published", authGuard, async (c) => {
       currency: EXAM_CURRENCY,
       free: isExamFree(exam),
       paid: paidIds.has(exam.id),
+      // The product the Android app sells for this exam (null when free).
+      googlePlayProductId: examProductId(exam),
     }))
   );
 });
@@ -588,7 +610,59 @@ examsRouter.get("/:id/payment-status", authGuard, async (c) => {
     paid,
     price: exam.price ?? 0,
     currency: EXAM_CURRENCY,
+    googlePlayProductId: examProductId(exam),
   });
+});
+
+// POST /api/exams/:id/google-play/verify {productId, purchaseToken} - the
+// Android app calls this after Google Play reports a purchase (and again for
+// any purchase it finds unfinished on start-up). The backend checks it with
+// Google, unlocks the exam and consumes the purchase.
+examsRouter.post("/:id/google-play/verify", authGuard, async (c) => {
+  const { id } = c.req.param();
+  const user = c.get("user");
+
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "Invalid JSON body" }, 400);
+  }
+  const parsed = googlePlayVerifySchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.issues[0].message }, 400);
+  }
+
+  const config = googlePlayConfig(c.env);
+  if (!config) {
+    console.error("[google-play] GOOGLE_PLAY_SERVICE_ACCOUNT not set; can't verify purchases");
+    return c.json({ error: "Purchases can't be confirmed right now. Your payment is safe; please try again later." }, 503);
+  }
+
+  const db = createDb(c.env.DATABASE_URL);
+  // Unpublished exams too: a purchase made just before unpublishing must still count.
+  const [exam] = await db.select().from(exams).where(eq(exams.id, id)).limit(1);
+  if (!exam) {
+    return c.json({ error: "Exam not found" }, 404);
+  }
+
+  const result = await verifyGooglePlayPurchase(db, config, {
+    userId: user.sub,
+    exam,
+    productId: parsed.data.productId,
+    purchaseToken: parsed.data.purchaseToken,
+  });
+
+  if (result.ok) {
+    if (result.newlyConfirmed) {
+      c.executionCtx.waitUntil(notifyPaid(db, pushConfig(c.env), result.payment));
+    }
+    return c.json({ paid: true });
+  }
+  if (result.pending) {
+    return c.json({ paid: false, pending: true }, 202);
+  }
+  return c.json({ paid: false, error: result.error }, result.status);
 });
 
 // POST /api/exams/:id/grant-access {userId} - admin: mark an exam as paid for

@@ -15,3 +15,26 @@ TEST_DATABASE_URL=postgresql://username:password@ep-xxxxx-test.us-east-2.aws.neo
 # it with `npx wrangler secret put PAYSTACK_SECRET_KEY`. Exams with a price
 # can't be bought until this is set (checkout returns 503).
 PAYSTACK_SECRET_KEY=sk_test_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+# ── Email (password reset codes) ─────────────────────────────────────────
+# Resend (https://resend.com → API Keys). In production set each one with
+# `npx wrangler secret put <NAME>`. Without RESEND_API_KEY and EMAIL_FROM,
+# "Forgot password" answers 503 instead of pretending to send a code.
+RESEND_API_KEY=re_xxxxxxxxxxxxxxxxxxxxxxxxxxxx
+# Sender. Its domain must be verified in Resend (Domains → Add domain → add
+# the DNS records it shows). Format: Name <address>
+EMAIL_FROM=WTGF <support@yourdomain.com>
+# Optional: where replies to the email go (a real inbox).
+EMAIL_REPLY_TO=support@yourdomain.com
+# Optional: app name used in the email text (default WTGF).
+APP_NAME=WTGF
+
+# ── Google Play Billing (paid exams on Android) ───────────────────────────
+# A Google Cloud service account linked in Play Console → Users and
+# permissions, with "View financial data" and "Manage orders and
+# subscriptions". Paste the whole JSON key on one line. In production:
+#   npx wrangler secret put GOOGLE_PLAY_SERVICE_ACCOUNT < key.json
+# Without it, /api/exams/:id/google-play/verify answers 503.
+GOOGLE_PLAY_SERVICE_ACCOUNT={"type":"service_account","client_email":"...","private_key":"-----BEGIN PRIVATE KEY-----\n...","private_key_id":"..."}
+# Optional, defaults to com.wtgf.app
+GOOGLE_PLAY_PACKAGE_NAME=com.wtgf.app

@@ -114,3 +114,13 @@ export async function revokeAllForUser(db: Db, userId: string): Promise<void> {
       and(eq(refreshTokens.userId, userId), isNull(refreshTokens.revokedAt))
     );
 }
+
+/**
+ * End every session of a user after a password change or reset. The tokens
+ * are deleted, not marked revoked: another device presenting its old token
+ * later must look "unknown", not "reused", or reuse detection would also end
+ * the session just issued on this device.
+ */
+export async function endAllSessions(db: Db, userId: string): Promise<void> {
+  await db.delete(refreshTokens).where(eq(refreshTokens.userId, userId));
+}
