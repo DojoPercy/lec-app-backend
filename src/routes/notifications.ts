@@ -26,11 +26,13 @@ const notificationsRouter = new Hono<Env>();
 const deviceSchema = z.object({
   token: z.string().max(255).refine(isExpoPushToken, "Invalid Expo push token"),
   platform: z.enum(["android", "ios", "web"]).optional(),
+  appVersion: z.string().regex(/^\d+(\.\d+){0,3}$/, "Invalid app version").max(20).optional(),
 });
 
-const preferencesSchema = z.object({
-  reminders: z.boolean(),
-});
+// Either switch can be sent alone.
+const preferencesSchema = z
+  .object({ reminders: z.boolean().optional(), podcasts: z.boolean().optional() })
+  .refine((d) => d.reminders !== undefined || d.podcasts !== undefined, "Nothing to update");
 
 const routeDataSchema = z
   .object({
@@ -71,10 +73,15 @@ notificationsRouter.post("/devices", authGuard, async (c) => {
   // A device belongs to whoever signed in on it last.
   await db
     .insert(pushTokens)
-    .values({ userId: user.sub, token: parsed.data.token, platform: parsed.data.platform ?? null })
+    .values({
+      userId: user.sub,
+      token: parsed.data.token,
+      platform: parsed.data.platform ?? null,
+      appVersion: parsed.data.appVersion ?? null,
+    })
     .onConflictDoUpdate({
       target: pushTokens.token,
-      set: { userId: user.sub, platform: parsed.data.platform ?? null, lastSeenAt: now },
+      set: { userId: user.sub, platform: parsed.data.platform ?? null, appVersion: parsed.data.appVersion ?? null, lastSeenAt: now },
     });
 
   return c.json({ registered: true });
@@ -147,15 +154,15 @@ notificationsRouter.post("/:id/read", authGuard, async (c) => {
   return c.json({ ok: true });
 });
 
-// GET/PUT /api/notifications/preferences - reminders on/off.
+// GET/PUT /api/notifications/preferences - learning reminders and podcast alerts, each on/off.
 notificationsRouter.get("/preferences", authGuard, async (c) => {
   const db = createDb(c.env.DATABASE_URL);
   const [row] = await db
-    .select({ reminders: users.notifyReminders })
+    .select({ reminders: users.notifyReminders, podcasts: users.notifyPodcasts })
     .from(users)
     .where(eq(users.id, c.get("user").sub))
     .limit(1);
-  return c.json({ reminders: row?.reminders ?? true });
+  return c.json({ reminders: row?.reminders ?? true, podcasts: row?.podcasts ?? true });
 });
 
 notificationsRouter.put("/preferences", authGuard, async (c) => {
@@ -164,11 +171,15 @@ notificationsRouter.put("/preferences", authGuard, async (c) => {
     return c.json({ error: parsed.error.issues[0].message }, 400);
   }
   const db = createDb(c.env.DATABASE_URL);
-  await db
+  const [row] = await db
     .update(users)
-    .set({ notifyReminders: parsed.data.reminders })
-    .where(eq(users.id, c.get("user").sub));
-  return c.json({ reminders: parsed.data.reminders });
+    .set({
+      ...(parsed.data.reminders !== undefined ? { notifyReminders: parsed.data.reminders } : {}),
+      ...(parsed.data.podcasts !== undefined ? { notifyPodcasts: parsed.data.podcasts } : {}),
+    })
+    .where(eq(users.id, c.get("user").sub))
+    .returning({ reminders: users.notifyReminders, podcasts: users.notifyPodcasts });
+  return c.json({ reminders: row?.reminders ?? true, podcasts: row?.podcasts ?? true });
 });
 
 // POST /api/notifications/broadcast (admin) - announcement to every user,

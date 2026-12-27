@@ -1,6 +1,6 @@
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, gt, inArray, sql } from "drizzle-orm";
 import type { Db } from "../db";
-import { exams, notifications, users, type Payment } from "../db/schema";
+import { enrollments, exams, notifications, users, type Payment } from "../db/schema";
 import { sendPushes, tokensForUsers, type ExpoPushConfig } from "./expo-push";
 
 export type NotificationType =
@@ -10,6 +10,9 @@ export type NotificationType =
   | "reminder_continue_course"
   | "reminder_exam_ready"
   | "reminder_finish_payment"
+  | "reminder_start_course"
+  | "course_new_lesson"
+  | "podcast_episode"
   | "announcement";
 
 /** Reminder types respect the user's "reminders" preference; the rest always go out. */
@@ -17,7 +20,23 @@ const REMINDER_TYPES: NotificationType[] = [
   "reminder_continue_course",
   "reminder_exam_ready",
   "reminder_finish_payment",
+  "reminder_start_course",
+  "course_new_lesson",
 ];
+
+/**
+ * Nudges that are capped so nobody is nagged: at most 1 a day and 3 a week per
+ * person, and only the most useful one when several are due at once. Lower
+ * number = more useful. Event pushes (payments, certificates, a new lesson,
+ * a new episode) are never capped.
+ */
+const NUDGE_PRIORITY: Partial<Record<NotificationType, number>> = {
+  reminder_exam_ready: 1,
+  reminder_start_course: 2,
+  reminder_continue_course: 3,
+};
+export const NUDGES_PER_DAY = 1;
+export const NUDGES_PER_WEEK = 3;
 
 export type NewNotification = {
   userId: string;
@@ -61,7 +80,8 @@ export async function notifyUsers(db: Db, config: ExpoPushConfig, items: NewNoti
       .where(inArray(users.id, reminderUserIds));
     optedOut = new Set(rows.filter((r) => !r.notifyReminders).map((r) => r.id));
   }
-  const wanted = items.filter((i) => !(REMINDER_TYPES.includes(i.type) && optedOut.has(i.userId)));
+  let wanted = items.filter((i) => !(REMINDER_TYPES.includes(i.type) && optedOut.has(i.userId)));
+  wanted = await capNudges(db, wanted);
   if (wanted.length === 0) return 0;
 
   const created = await db
@@ -95,6 +115,40 @@ export async function notifyUsers(db: Db, config: ExpoPushConfig, items: NewNoti
   await sendPushes(db, config, messages);
 
   return created.length;
+}
+
+/** Applies the daily/weekly nudge cap (see NUDGE_PRIORITY). Other notifications pass through. */
+async function capNudges(db: Db, items: NewNotification[]): Promise<NewNotification[]> {
+  const nudges = items.filter((i) => i.type in NUDGE_PRIORITY);
+  if (nudges.length === 0) return items;
+
+  const nudgeTypes = Object.keys(NUDGE_PRIORITY);
+  const userIds = [...new Set(nudges.map((i) => i.userId))];
+  const recent = await db
+    .select({
+      userId: notifications.userId,
+      day: sql<number>`count(*) filter (where ${notifications.createdAt} > (now() at time zone 'utc') - interval '1 day')::int`,
+      week: sql<number>`count(*)::int`,
+    })
+    .from(notifications)
+    .where(
+      and(
+        inArray(notifications.userId, userIds),
+        inArray(notifications.type, nudgeTypes),
+        gt(notifications.createdAt, sql`(now() at time zone 'utc') - interval '7 days'`)
+      )
+    )
+    .groupBy(notifications.userId);
+  const blocked = new Set(recent.filter((r) => r.day >= NUDGES_PER_DAY || r.week >= NUDGES_PER_WEEK).map((r) => r.userId));
+
+  // One nudge per person per run: the most useful one.
+  const best = new Map<string, NewNotification>();
+  for (const n of nudges) {
+    if (blocked.has(n.userId)) continue;
+    const cur = best.get(n.userId);
+    if (!cur || NUDGE_PRIORITY[n.type]! < NUDGE_PRIORITY[cur.type]!) best.set(n.userId, n);
+  }
+  return items.filter((i) => !(i.type in NUDGE_PRIORITY) || best.get(i.userId) === i);
 }
 
 // --- Event notifications ---
@@ -161,4 +215,25 @@ export async function notifyPaid(db: Db, config: ExpoPushConfig, payment: Paymen
     examId: payment.examId,
     examTitle: exam?.title ?? "your exam",
   });
+}
+
+/** Newest lesson added to a course: tell everyone enrolled in it. */
+export async function notifyNewLesson(
+  db: Db,
+  config: ExpoPushConfig,
+  l: { courseId: string; courseTitle: string; sectionId: string; lessonTitle: string }
+): Promise<number> {
+  const enrolled = await db.select({ userId: enrollments.userId }).from(enrollments).where(eq(enrollments.courseId, l.courseId));
+  return notifyUsers(
+    db,
+    config,
+    enrolled.map((e) => ({
+      userId: e.userId,
+      type: "course_new_lesson" as const,
+      title: `New lesson: ${l.lessonTitle}`,
+      body: `A new lesson was added to ${l.courseTitle}. Tap to watch it.`,
+      data: { url: "/(screens)/course-detail", params: { courseId: l.courseId } },
+      dedupeKey: `lesson:${l.sectionId}`,
+    }))
+  );
 }

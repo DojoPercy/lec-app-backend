@@ -10,6 +10,7 @@ import {
   boolean,
   index,
   jsonb,
+  customType,
 } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 
@@ -34,6 +35,8 @@ export const users = pgTable(
     // Reminder pushes (inactivity, exam ready, unfinished payment). Event
     // notifications such as "payment confirmed" are always sent.
     notifyReminders: boolean().default(true).notNull(),
+    // New podcast episodes. Separate from reminders so either can be muted alone.
+    notifyPodcasts: boolean().default(true).notNull(),
   },
   (table) => [
     unique("UQ_97672ac88f789774dd47f7c8be3").on(table.email),
@@ -384,6 +387,8 @@ export const pushTokens = pgTable(
     userId: uuid().notNull(),
     token: varchar({ length: 255 }).notNull(),
     platform: varchar({ length: 16 }),
+    // The app version that registered this device. Lets us send a feature's pushes only to phones that have it.
+    appVersion: varchar({ length: 20 }),
     createdAt: timestamp({ mode: "string" }).defaultNow().notNull(),
     // Updated whenever the app registers on launch: our "last active" signal.
     lastSeenAt: timestamp({ mode: "string" }).defaultNow().notNull(),
@@ -439,6 +444,91 @@ export const pushTickets = pgTable(
   (table) => [index("idx_push_tickets_created").on(table.createdAt)]
 );
 
+// Notices shown on the app's Home screen (church camp, new course, ...). One
+// is "live" while isActive, startsAt has passed and endsAt (if any) has not.
+// linkUrl is either an app screen ("/(main)/courses") or an https address.
+export const announcements = pgTable(
+  "announcements",
+  {
+    id: uuid()
+      .default(sql`gen_random_uuid()`)
+      .primaryKey()
+      .notNull(),
+    title: varchar({ length: 160 }).notNull(),
+    body: text(),
+    imageUrl: varchar({ length: 500 }),
+    linkUrl: varchar({ length: 500 }),
+    startsAt: timestamp({ mode: "string" }).defaultNow().notNull(),
+    endsAt: timestamp({ mode: "string" }),
+    isActive: boolean().default(true).notNull(),
+    createdBy: uuid(),
+    createdAt: timestamp({ mode: "string" }).defaultNow().notNull(),
+    updatedAt: timestamp({ mode: "string" }).defaultNow().notNull(),
+  },
+  (table) => [
+    foreignKey({
+      columns: [table.createdBy],
+      foreignColumns: [users.id],
+      name: "FK_announcements_created_by",
+    }).onDelete("set null"),
+    index("idx_announcements_live").on(table.isActive, table.startsAt),
+  ]
+);
+
+// A photo stored in the database and served by GET /api/announcements/:id/image,
+// so posting an announcement image needs no separate file hosting. Kept in its
+// own table so the list query never reads the bytes.
+const bytea = customType<{ data: Uint8Array; driverData: string }>({
+  dataType() {
+    return "bytea";
+  },
+});
+
+export const announcementImages = pgTable(
+  "announcement_images",
+  {
+    announcementId: uuid().primaryKey().notNull(),
+    contentType: varchar({ length: 50 }).notNull(),
+    data: bytea().notNull(),
+    createdAt: timestamp({ mode: "string" }).defaultNow().notNull(),
+  },
+  (table) => [
+    foreignKey({
+      columns: [table.announcementId],
+      foreignColumns: [announcements.id],
+      name: "FK_announcement_images_announcement",
+    }).onDelete("cascade"),
+  ]
+);
+
+// Episodes copied from the two public podcast feeds (see src/lib/podcast-feed.ts).
+// Only the audio ADDRESS is stored, never the audio. (feed, guid) is unique, so
+// re-reading a feed never duplicates an episode.
+export const podcastEpisodes = pgTable(
+  "podcast_episodes",
+  {
+    id: uuid()
+      .default(sql`gen_random_uuid()`)
+      .primaryKey()
+      .notNull(),
+    feed: varchar({ length: 20 }).notNull(),
+    guid: varchar({ length: 200 }).notNull(),
+    title: varchar({ length: 300 }).notNull(),
+    description: text(),
+    audioUrl: varchar({ length: 600 }).notNull(),
+    imageUrl: varchar({ length: 600 }),
+    durationSec: integer(),
+    sizeBytes: integer(),
+    publishedAt: timestamp({ mode: "string" }).notNull(),
+    isHidden: boolean().default(false).notNull(),
+    createdAt: timestamp({ mode: "string" }).defaultNow().notNull(),
+  },
+  (table) => [
+    unique("UQ_podcast_episodes_feed_guid").on(table.feed, table.guid),
+    index("idx_podcast_episodes_feed_published").on(table.feed, table.publishedAt),
+  ]
+);
+
 // Long-lived sessions. Only a SHA-256 hash of each refresh token is stored;
 // tokens are single-use and rotated on every refresh.
 export const refreshTokens = pgTable(
@@ -484,3 +574,4 @@ export type Certificate = typeof certificates.$inferSelect;
 export type Payment = typeof payments.$inferSelect;
 export type PushToken = typeof pushTokens.$inferSelect;
 export type Notification = typeof notifications.$inferSelect;
+export type Announcement = typeof announcements.$inferSelect;

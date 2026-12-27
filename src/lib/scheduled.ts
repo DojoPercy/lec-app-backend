@@ -6,6 +6,7 @@ import { pruneThrottle } from "./auth-throttle";
 import { processReceipts } from "./expo-push";
 import { processGooglePlayRefunds, reconcilePayment, retryUnfinalizedGooglePlay } from "./exam-payment";
 import { googlePlayConfig, type GooglePlayEnv } from "./google-play";
+import { syncPodcasts } from "./podcast-feed";
 import { notifyPaid, notifyUsers, pushConfig, type NewNotification, type NotifyEnv } from "./notify";
 
 export type ScheduledEnv = NotifyEnv & GooglePlayEnv & {
@@ -20,6 +21,8 @@ export const CRON_FREQUENT = "*/15 * * * *";
 export const CRON_DAILY_REMINDERS = "0 18 * * *";
 
 const INACTIVE_DAYS = 3;
+/** How long a new enrolment gets the "start your first lesson" nudges. */
+const START_NUDGE_DAYS = 14;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** Bucket number for "at most once per N days" dedupe keys. */
@@ -96,7 +99,10 @@ export async function runFrequentJobs(db: Db, env: ScheduledEnv): Promise<Record
       })
     : 0;
 
-  return { receipts, reconciled, googlePlayConsumed: consumed };
+  // The feeds change at most daily, so look once an hour (first run of each hour).
+  const podcasts = new Date().getUTCMinutes() < 15 ? await syncPodcasts(db, env) : null;
+
+  return { receipts, reconciled, googlePlayConsumed: consumed, podcasts };
 }
 
 /** Daily: nudge people who stalled. Each reminder is deduped per period. */
@@ -111,8 +117,10 @@ export async function sendDailyReminders(db: Db, env: ScheduledEnv): Promise<Rec
     title: string;
     total: number;
     done: number;
+    enrolledDays: number;
   }>(sql`
     select e."userId", e."courseId", c.title,
+           floor(extract(epoch from (now() - min(e."createdAt"))) / 86400)::int as "enrolledDays",
            count(s.id)::int as total,
            (count(p.id) filter (where p.completed))::int as done
     from enrollments e
@@ -129,6 +137,8 @@ export async function sendDailyReminders(db: Db, env: ScheduledEnv): Promise<Rec
     having (count(p.id) filter (where p.completed)) < count(s.id)
   `);
   for (const r of stalled.rows) {
+    // Brand-new enrolments that never started get the "start" nudges below instead.
+    if (r.done === 0 && r.enrolledDays <= START_NUDGE_DAYS) continue;
     items.push({
       userId: r.userId,
       type: "reminder_continue_course",
@@ -139,6 +149,38 @@ export async function sendDailyReminders(db: Db, env: ScheduledEnv): Promise<Rec
           : `Your ${r.total} lessons are waiting. Start the first one today.`,
       data: { url: "/(screens)/course-detail", params: { courseId: r.courseId } },
       dedupeKey: `continue:${r.courseId}:${period(7)}`,
+    });
+  }
+
+  // 1b. Enrolled but never watched a lesson: a gentle nudge a day later and a
+  // firmer one on day 4, then the weekly "continue" reminder takes over after two weeks.
+  const neverStarted = await db.execute<{ userId: string; courseId: string; title: string; lessons: number; days: number }>(sql`
+    select e."userId", e."courseId", c.title,
+           (select count(*)::int from sections s where s."courseId" = e."courseId") as lessons,
+           floor(extract(epoch from (now() - e."createdAt")) / 86400)::int as days
+    from enrollments e
+    join courses c on c.id = e."courseId"
+    where e."createdAt" < now() - interval '20 hours'
+      and e."createdAt" > now() - make_interval(days => ${START_NUDGE_DAYS})
+      and exists (select 1 from sections s where s."courseId" = e."courseId")
+      and not exists (
+        select 1 from progress p join sections s on s.id = p."sectionId"
+        where s."courseId" = e."courseId" and p."userId" = e."userId" and p.completed
+      )
+  `);
+  for (const r of neverStarted.rows) {
+    const late = r.days >= 4;
+    items.push({
+      userId: r.userId,
+      type: "reminder_start_course",
+      title: late ? `Still thinking about ${r.title}?` : `Ready to start ${r.title}?`,
+      body: late
+        ? "Your first lesson is a short one. Take 10 minutes today and get going."
+        : r.lessons === 1
+          ? "Your lesson is waiting. Start it now, it only takes a few minutes."
+          : `Your ${r.lessons} lessons are waiting. Start with lesson 1 today.`,
+      data: { url: "/(screens)/course-detail", params: { courseId: r.courseId } },
+      dedupeKey: `start:${r.courseId}:${late ? "late" : "first"}`,
     });
   }
 
@@ -194,7 +236,7 @@ export async function sendDailyReminders(db: Db, env: ScheduledEnv): Promise<Rec
 
   const sent = await notifyUsers(db, config, items);
   return {
-    candidates: { continueCourse: stalled.rows.length, examReady: examReady.rows.length, finishPayment: unpaid.rows.length },
+    candidates: { continueCourse: stalled.rows.length, startCourse: neverStarted.rows.length, examReady: examReady.rows.length, finishPayment: unpaid.rows.length },
     sent,
   };
 }

@@ -78,6 +78,34 @@
       "when": 1798167929237,
       "tag": "0010_google_play_billing",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1798290679967,
+      "tag": "0011_announcements",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1798330629944,
+      "tag": "0012_announcement_images",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1798330968239,
+      "tag": "0013_podcast_episodes",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1798332021499,
+      "tag": "0014_push_podcasts_and_app_version",
+      "breakpoints": true
     }
   ]
 }
